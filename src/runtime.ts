@@ -1,10 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as vscode from 'vscode'
 import { DEEPSEEK_API_KEY_SECRET } from './credentials.js'
-import { findSourceRoot, parseDshWebUrl, resolveLaunch, type LaunchCommand, webArgsForDshVersion } from './launch.js'
+import { dshNodeInterpreter, findSourceRoot, parseDshWebUrl, resolveLaunch, type LaunchCommand, webArgsForDshVersion } from './launch.js'
 import {
   DEFAULT_DSH_SERVER_URL,
   DEFAULT_DSH_WEB_ARGS,
+  needsNodeCheck,
+  nodeUpgradeHint,
   probeDshServer,
   shouldProbeExistingDsh,
 } from './runtime-endpoint.js'
@@ -46,7 +48,7 @@ function deferredStart(): PendingStart {
   return { resolve, reject, promise }
 }
 
-function readDshVersion(launch: LaunchCommand, cwd: string): Promise<string | undefined> {
+function readVersion(launch: LaunchCommand, cwd: string): Promise<string | undefined> {
   return new Promise(resolve => {
     let settled = false
     let output = ''
@@ -171,6 +173,7 @@ export class DshRuntime implements vscode.Disposable {
 
     let launch: LaunchCommand
     let version: string | undefined
+    let nodeHint: string | undefined
     let storedApiKey: string | undefined
     try {
       if (target?.kind === 'external') {
@@ -226,9 +229,17 @@ export class DshRuntime implements vscode.Disposable {
       const versionLaunch = resolveLaunch(this.context.extensionUri.fsPath, configuredExecutable, ['--version'], {
         cwd: workspace.fsPath,
       })
-      version = await readDshVersion(versionLaunch, workspace.fsPath)
+      version = await readVersion(versionLaunch, workspace.fsPath)
       if (this.pending !== pending) return pending.promise
       assertSupportedDshVersion(version)
+      if (needsNodeCheck(version)) {
+        const interpreter = dshNodeInterpreter(versionLaunch)
+        const node = versionLaunch.sourceCheckout ? process.versions.node : interpreter === undefined ? undefined
+          : await readVersion({ command: interpreter, args: ['--version'], sourceCheckout: false }, workspace.fsPath)
+        if (this.pending !== pending) return pending.promise
+        nodeHint = nodeUpgradeHint(node, versionLaunch.sourceCheckout)
+        if (nodeHint) this.output.appendLine(`[runtime] ${nodeHint}`)
+      }
       const versionedArgs = webArgsForDshVersion(configuredArgs, version)
       const args = applyRuntimeLaunchPreparation(versionedArgs, version, launchPreparation)
       launch = resolveLaunch(this.context.extensionUri.fsPath, configuredExecutable, args, {
@@ -301,7 +312,7 @@ export class DshRuntime implements vscode.Disposable {
         return
       }
       if (this.pending !== undefined) {
-        this.failStart(new Error(detail), pending)
+        this.failStart(new Error(nodeHint ? `${detail} ${nodeHint}` : detail), pending)
       } else {
         this.publish({ kind: 'failed', message: detail })
       }
@@ -309,7 +320,8 @@ export class DshRuntime implements vscode.Disposable {
 
     this.startupTimer = setTimeout(() => {
       if (this.pending !== pending) return
-      this.failStart(new Error(`DSH did not report a web URL within ${String(timeoutMs)} ms.`), pending)
+      const detail = `DSH did not report a web URL within ${String(timeoutMs)} ms.`
+      this.failStart(new Error(nodeHint ? `${detail} ${nodeHint}` : detail), pending)
       void this.stop(true)
     }, timeoutMs)
 

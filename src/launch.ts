@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -19,6 +19,30 @@ interface LaunchHost {
 
 const SOURCE_ROOT_PACKAGE = '@deepseek-ai/dsh-root'
 const INSTALLED_PACKAGE = '@deepseek-ai/dsh'
+
+/** Identify the interpreter of a known CLI, not the Node running the extension.
+ * Leave arbitrary shims, native executables and custom wrappers alone. */
+export function dshNodeInterpreter(launch: LaunchCommand, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (launch.sourceCheckout) return process.execPath
+  if (process.platform === 'win32') {
+    return executableBasename(launch.command).toLowerCase() === 'node.exe' ? launch.command : undefined
+  }
+  const candidates = isAbsolute(launch.command) ? [launch.command]
+    : (env.PATH ?? '').split(':').filter(isAbsolute).map(dir => join(dir, launch.command))
+  for (const file of candidates) {
+    if (!existsSync(file)) continue
+    try {
+      if (!statSync(file).isFile()) return undefined
+      const fd = openSync(file, 'r')
+      try {
+        const prefix = Buffer.alloc(128)
+        const size = readSync(fd, prefix, 0, prefix.length, 0)
+        return /^#!\s*\/usr\/bin\/env\s+node\r?\n/.test(prefix.toString('utf8', 0, size)) ? 'node' : undefined
+      } finally { closeSync(fd) }
+    } catch { return undefined }
+  }
+  return undefined
+}
 
 function hostPath(env: Readonly<Record<string, string | undefined>>): string {
   for (const [key, value] of Object.entries(env)) {
