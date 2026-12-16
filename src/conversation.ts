@@ -147,6 +147,7 @@ function projectChunk(current: ConversationMessage | undefined, id: string, chun
 export interface ConversationImage {
   attachmentId: string
   mediaType: ImageMediaType
+  bytes?: number
   width: number
   height: number
   name?: string
@@ -236,6 +237,8 @@ function imageContent(value: unknown): ConversationImage[] {
         found.set(attachment.attachmentId, {
           attachmentId: attachment.attachmentId,
           mediaType,
+          ...(typeof attachment.bytes === 'number' && Number.isSafeInteger(attachment.bytes) && attachment.bytes > 0
+            ? { bytes: attachment.bytes } : {}),
           width: attachment.width,
           height: attachment.height,
           ...(typeof attachment.name === 'string' ? { name: attachment.name } : {}),

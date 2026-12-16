@@ -354,7 +354,7 @@ describe('DSH Remote chat transport', () => {
     const h = harness()
     await h.client.renameSession('s', 'Renamed')
     await h.client.archiveSession('s')
-    await h.client.attachment('s', 'image')
+    await h.client.attachment('s', { attachmentId: 'image', mediaType: 'image/png', width: 1, height: 1 })
     await h.client.pluginInventory()
     await h.client.settings()
     await h.client.mutateSettings('ns', [{ op: 'set', path: ['x'], value: 1 }], 3)
@@ -376,12 +376,30 @@ describe('DSH Remote chat transport', () => {
     ])
   })
 
+  it('reads a complete stored image reference and retries by ID only on old request schemas', async () => {
+    const h = harness()
+    const ref = { attachmentId: 'id', mediaType: 'image/webp' as const, width: 5, height: 3, bytes: 2048, name: 'p.png' }
+    const image = { ...ref, data: 'cached', error: 'local' }
+    await h.client.attachment('s', image)
+    expect(h.requests).toEqual([{ endpoint: 'session/attachment', args: { request: { sessionId: 's', attachment: ref } } }])
+    vi.mocked(h.connection.call).mockRejectedValueOnce(new DshConnectionError('gateway/input-invalid',
+      'typert gateway: session/attachment: wire field "request" failed boundary validation'))
+    await h.client.attachment('s', image)
+    expect(h.requests.at(-1)?.args).toEqual({ request: { sessionId: 's', attachmentId: 'id' } })
+    for (const code of ['authentication-required', 'session/attachment-invalid', 'gateway/input-invalid']) {
+      vi.mocked(h.connection.call).mockRejectedValueOnce(new DshConnectionError(code, 'Other failure'))
+      await expect(h.client.attachment('s', image)).rejects.toMatchObject({ code })
+    }
+    expect(h.connection.call).toHaveBeenCalledTimes(6)
+  })
+
   it('buffers post-snapshot events until activation, and pins turn-aware pagination to the opening cursor', async () => {
     const h = harness()
     await h.client.startStreams()
     const opening = await h.client.openSession('s')
     const follow = h.outgoing.find(frame => frame.endpoint === 'session/follow')
     expect(follow?.payload.args.request).toMatchObject({
+      activate: true,
       maxMessages: 500,
       turnWindow: { minMessages: 50, minTurns: 2 },
     })

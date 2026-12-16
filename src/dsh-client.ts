@@ -238,7 +238,19 @@ export class DshClient {
     return { current, routable, groups: catalog.groups, failures: catalog.failures }
   }
 
-  attachment(sessionId: string, attachmentId: string): Promise<{ attachment: ImageAttachment; data: string }> {
+  async attachment(sessionId: string, image: Omit<ImageAttachment, 'bytes'> & { bytes?: number }): Promise<{ attachment: ImageAttachment; data: string }> {
+    const { attachmentId, bytes, mediaType, width, height, name } = image
+    if (bytes !== undefined) {
+      // Use only the durable reference, never a hydrated data URL or UI state.
+      const attachment = { attachmentId, bytes, mediaType, width, height, ...(name === undefined ? {} : { name }) }
+      try { return await this.call('session/attachment', { request: { sessionId, attachment } }) }
+      catch (error) {
+        // Older gateways reject the reference at the request schema boundary.
+        // Never retry auth, missing images or errors returned by the attachment store.
+        if (!(error instanceof DshConnectionError && error.code === 'gateway/input-invalid'
+          && error.message.includes('session/attachment: wire field "request" failed boundary validation'))) throw error
+      }
+    }
     return this.call('session/attachment', { request: { sessionId, attachmentId } })
   }
   pluginInventory(): Promise<PluginInventorySnapshot> { return this.call('pluginInventory/list', {}) }

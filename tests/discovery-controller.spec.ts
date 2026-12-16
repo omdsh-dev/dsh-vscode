@@ -776,7 +776,7 @@ describe('sidebar attachments after reconnect', () => {
     next.client.attachment.mockResolvedValue({ attachment, data: 'aW1hZ2U=' })
     next.client.openSession.mockResolvedValue(opening as any)
     await h.controller.reconnect()
-    expect(next.client.attachment).toHaveBeenCalledExactlyOnceWith('a', 'picture')
+    expect(next.client.attachment).toHaveBeenCalledExactlyOnceWith('a', attachment)
     await vi.waitFor(() => expect(h.controller.state.messages[0]?.images?.[0]?.data).toBe('aW1hZ2U='))
     expect(h.controller.state.messages[0]?.images?.[0]?.error).toBeUndefined()
   })

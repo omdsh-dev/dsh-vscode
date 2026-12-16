@@ -152,7 +152,9 @@ export class DshSessionFeed {
         if (this.follow === state) this.closeFollow(new Error('DSH session snapshot timed out.'))
       }, 30_000)
       state.reject = error => { clearTimeout(timer); reject(error) }
-      state.cancel = this.streams.open('session/follow', { request: { address: { kind: 'session', sessionId }, ...HISTORY_PAGE_OPTIONS, assistantStream: true } }, raw => {
+      state.cancel = this.streams.open('session/follow', { request: {
+        address: { kind: 'session', sessionId }, ...HISTORY_PAGE_OPTIONS, activate: true, assistantStream: true,
+      } }, raw => {
         if (this.follow !== state) return
         if (!wireRecord(raw)) throw new Error('Invalid session frame.')
         if (!opened) {
