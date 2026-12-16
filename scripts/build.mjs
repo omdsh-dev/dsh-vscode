@@ -48,6 +48,8 @@ await build({
 })
 
 const require = createRequire(import.meta.url)
+const patchRoot = dirname(require.resolve('@deepseek-ai/dsh-fs-patch/package.json'))
+await copyFile(join(patchRoot, 'LICENSE'), new URL('../dist/dsh-fs-patch.LICENSE.txt', import.meta.url))
 const katexRoot = dirname(require.resolve('katex/package.json'))
 await mkdir('dist/webview/fonts', { recursive: true })
 await copyFile(join(katexRoot, 'dist/katex.min.css'), 'dist/webview/katex.min.css')

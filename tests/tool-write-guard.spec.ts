@@ -8,6 +8,17 @@ function event(type: string, data: unknown): DshEvent {
 }
 
 describe('toolWriteIntents', () => {
+  it('guards every patch target before dispatch, including deletions and both sides of a move', () => {
+    const input = ['*** Begin Patch', '*** Add File: first file', '+*** Delete File: not-a-target',
+      '*** Update File: a', '*** Move to: b', '@@', '-old', '+new', '*** Delete File: c',
+      '*** Update File: d', '@@', '-old', '+new', '*** End Patch'].join('\r\n')
+    const block = { type: 'tool-call', name: 'apply_patch', id: 'patch', arguments: JSON.stringify({ input }) }
+    const expected = [{ callId: 'patch', paths: ['first file', 'a', 'b', 'c', 'd'] }]
+    expect(toolWriteIntents(event('assistant/message', { message: { content: [block] } }))).toEqual(expected)
+    expect(toolWriteIntents(event('tool/call', { ...block, callId: block.id, arguments: { input } }))).toEqual(expected)
+    expect(toolWriteIntents(event('tool/call', { ...block, callId: block.id, arguments: { input: '*** Delete File: oops' } }))).toEqual([])
+  })
+
   it('detects a write in the completed assistant message before tool dispatch', () => {
     const value = event('assistant/message', {
       message: {
