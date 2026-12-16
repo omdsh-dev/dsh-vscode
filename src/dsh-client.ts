@@ -147,7 +147,14 @@ export class DshClient {
 
   constructor(private readonly connection: DshConnection, requestSessions: readonly string[] = []) {
     this.api = new DshRemoteApi(connection, this.lifetime.signal)
-    this.catalog = new RemoteRead(() => this.call('session/modelCatalog', {}), this.lifetime.signal)
+    this.catalog = new RemoteRead(async () => {
+      try { return await this.call<ModelCatalog>('models/catalog', {}) }
+      catch (error) {
+        // Only an absent Remote permits the pre-0.3 catalog, not a provider or auth failure.
+        if (!(error instanceof DshConnectionError && error.code === 'http-error' && error.status === 404)) throw error
+        return this.call<ModelCatalog>('session/modelCatalog', {})
+      }
+    }, this.lifetime.signal)
     this.presets = new RemoteRead(() => this.call('agentPresets/list', {}, 10_000), this.lifetime.signal)
     this.permissionCatalog = new RemoteRead(async () => {
       try {

@@ -287,19 +287,34 @@ export class DshSessionFeed {
     } else if (frame.type === 'jobs' && Array.isArray(frame.jobs)) {
       this.jobs.set(id, frame.jobs)
       this.publishJobs(id, frame.jobs)
-    } else if (frame.type === 'projection' && typeof frame.key === 'string' && Number.isSafeInteger(frame.seq)) {
-      if ((frame.seq as number) < (this.projectionFloors.get(id) ?? -1)) return
-      const map = this.projections.get(id) ?? new Map<string, Projection>()
-      if ((map.get(frame.key)?.seq ?? -1) > (frame.seq as number)) return
-      if (this.separateJobs && frame.key === 'inbox') inboxQueue(frame.value)
-      map.set(frame.key, { seq: frame.seq as number, value: frame.value })
-      this.projections.set(id, map)
-      if (frame.key === 'inbox' && this.follow?.sessionId === id && this.follow.active) {
-        this.mux({ type: 'session/queue', sessionId: id, items: this.queueItems(id) })
-      }
-      // Replayed from the newest cached value on activation, never from stale buffered values.
-      if (this.follow?.sessionId !== id || this.follow.active) this.mux({ type: 'session/projection', sessionId: id, key: frame.key, value: frame.value })
+    } else if (frame.type === 'projection' && typeof frame.seq === 'number' && Number.isSafeInteger(frame.seq)) {
+      this.updateProjections(id, frame.seq, frame)
     } else throw new Error('Invalid control update.')
+  }
+
+  private updateProjections(id: string, seq: number, frame: Record<string, unknown>): void {
+    if (seq < (this.projectionFloors.get(id) ?? -1)) return
+    // Since 0.2.2 one event publishes all changed keys at the same watermark.
+    // Validate the entire batch before mutating state or notifying synchronous readers.
+    const changes = 'changes' in frame ? frame.changes : [{ key: frame.key, val: frame.value }]
+    if (!Array.isArray(changes) || changes.length === 0) throw new Error('Invalid projection changes.')
+    const map = this.projections.get(id) ?? new Map<string, Projection>()
+    const updates = new Map<string, unknown>()
+    for (const change of changes) {
+      if (!wireRecord(change) || typeof change.key !== 'string' || !Object.hasOwn(change, 'val')
+        || updates.has(change.key)) throw new Error('Invalid projection change.')
+      if ((map.get(change.key)?.seq ?? -1) > seq) continue
+      if (this.separateJobs && change.key === 'inbox') inboxQueue(change.val)
+      updates.set(change.key, change.val)
+    }
+    for (const [key, value] of updates) map.set(key, { seq, value })
+    this.projections.set(id, map)
+    // Pending subscriptions replay the newest cached values when activated.
+    if (this.follow?.sessionId === id) {
+      if (!this.follow.active) return
+      if (updates.has('inbox')) this.mux({ type: 'session/queue', sessionId: id, items: this.queueItems(id) })
+    }
+    for (const [key, value] of updates) this.mux({ type: 'session/projection', sessionId: id, key, value })
   }
 
   private queueItems(sessionId: string): unknown[] {

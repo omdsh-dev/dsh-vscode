@@ -49,6 +49,7 @@ function harness(autoSnapshot = true, initialJobs: Record<string, unknown[]> = {
   const connection = {
     call: vi.fn(async (endpoint: string, args: unknown) => {
       requests.push({ endpoint, args })
+      if (endpoint === 'models/catalog' && !(endpoint in results)) throw new DshConnectionError('http-error', 'Missing', 404)
       if (endpoint === 'commands/execute' && (args as any).line === '') {
         throw new DshConnectionError('gateway/arguments-invalid', 'typert gateway: commands/execute: args fields do not match the descriptor: missing "images"; unexpected "submittedAttachments"')
       }
@@ -67,6 +68,23 @@ function harness(autoSnapshot = true, initialJobs: Record<string, unknown[]> = {
 }
 
 describe('DSH Remote chat transport', () => {
+  it('prefers the deployment catalog, falling back only on an absent Remote', async () => {
+    const modern = harness()
+    modern.results['models/catalog'] = modern.results['session/modelCatalog']
+    expect((await modern.client.models('s')).routable).toBe(true)
+    expect(modern.requests.map(r => r.endpoint)).toEqual(['models/catalog'])
+    const legacy = harness()
+    expect((await legacy.client.models('s')).routable).toBe(true)
+    expect(legacy.requests.map(r => r.endpoint)).toEqual(['models/catalog', 'session/modelCatalog'])
+  })
+
+  it.each(['authentication-required', 'gateway/internal', 'gateway/lookup-not-found', 'http-error'])('does not mask catalog error %s', async code => {
+    const h = harness()
+    vi.mocked(h.connection.call).mockRejectedValueOnce(new DshConnectionError(code, 'Denied', 403))
+    await expect(h.client.models('s')).rejects.toMatchObject({ code })
+    expect(h.connection.call).toHaveBeenCalledTimes(1)
+  })
+
   it.each([false, true])('only accepts HTTP 404 catalog fallback after a confirmed legacy baseline (modern=%s)', async modern => {
     const h = harness(true, {}, modern)
     await h.client.startStreams()
@@ -121,6 +139,27 @@ describe('DSH Remote chat transport', () => {
   const inbox = (queued: string[] = [], steering: string[] = []) => ({
     'next-turn': queued.map(id => ({ id, role: 'user', content: [{ type: 'text', text: id }] })),
     'next-step': steering.map(id => ({ id, role: 'user', content: [{ type: 'text', text: id }] })),
+  })
+
+  it('installs a projection batch atomically and ignores stale keys without losing other updates', async () => {
+    const h = harness(true, {}, true)
+    await h.client.startStreams()
+    ;(await h.client.openSession('s')).activate()
+    await h.client.models('s')
+    const seen: string[] = []
+    h.client.onFrame(({ payload }) => {
+      if (payload.type === 'session/queue') seen.push(h.client.currentModels('s')!.current.model)
+    })
+    const batch = (seq: number, changes: unknown[]) => h.push('session/control', { type: 'projection', sessionId: 's', seq, changes })
+    batch(9, [{ key: 'inbox', val: inbox(['first']) }, { key: 'modelSelection', val: { next: { provider: 'p', model: 'new' } } }])
+    batch(8, [{ key: 'inbox', val: inbox(['stale']) }, { key: 'title', val: 'title' }])
+    expect(seen).toEqual(['new'])
+    expect(h.frames.at(-1)?.payload).toMatchObject({ type: 'session/projection', key: 'title', value: 'title' })
+    expect(h.errors).toEqual([])
+    const count = h.frames.length
+    batch(10, [{ key: 'title', val: 'partial' }, { key: 'inbox', val: {} }])
+    expect(h.errors).toHaveLength(1)
+    expect(h.frames.slice(count).some(f => f.payload.type === 'session/projection')).toBe(false)
   })
 
   it('reads V4 Inbox from snapshots and newer control projections without stale queue replay', async () => {
