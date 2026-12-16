@@ -46,4 +46,15 @@ describe('comparableFilePath', () => {
       comparableFilePath(path.join(directory, 'future.ts')),
     )
   })
+
+  it.skipIf(process.platform === 'win32')('keeps file identities stable across creation under a symlinked parent', () => {
+    const directory = temporaryDirectory()
+    const alias = path.join(temporaryDirectory(), 'alias')
+    fs.symlinkSync(directory, alias)
+    const file = path.join(alias, 'new', 'file.ts')
+    const missing = comparableFilePath(file)
+    fs.mkdirSync(path.dirname(file))
+    fs.writeFileSync(file, 'test')
+    expect(comparableFilePath(file)).toBe(missing)
+  })
 })

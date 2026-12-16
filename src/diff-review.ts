@@ -5,8 +5,9 @@ import * as vscode from 'vscode'
 import type { DshEvent } from './conversation.js'
 import type { HistoryEntry } from './dsh-client.js'
 import { comparableFilePath } from './file-path.js'
-import { fileMutation, mutationDiff, diffsFromMeta, writeCreated, toolRecord, type FileMutation, type FileDiff } from './tool-presentation.js'
-import { diffLineStats, verifiedMutation } from './tool-diff.js'
+import { fileMutation, mutationDiff, diffsFromMeta, writeCreated, toolArguments, toolRecord, type FileMutation, type FileDiff } from './tool-presentation.js'
+import { diffLineStats, matchesHunks, normalizeDiffText, verifiedMutation } from './tool-diff.js'
+import { completedPatchCount, patchedText, patchOperations, patchPaths } from './tool-patch.js'
 import { normalizeToolResult } from './tool-result.js'
 
 export interface ChangedFileItem {
@@ -31,6 +32,11 @@ interface PendingFile {
   identity?: string
 }
 
+interface PendingCall {
+  files: Map<string, PendingFile>
+  patch?: ReturnType<typeof patchOperations>
+}
+
 interface ReviewSnapshot {
   before: string | null
   after: string | null
@@ -41,6 +47,7 @@ interface ReviewSnapshot {
 }
 
 interface ReviewFile {
+  cwd: string
   absolutePath: string
   displayPath: string
   turn: number
@@ -96,12 +103,13 @@ function inside(basePath: string, filePath: string): boolean {
 
 function projectPath(cwd: string, value: string): string | undefined {
   const resolved = path.normalize(path.isAbsolute(value) ? value : path.resolve(cwd, value))
-  if (!inside(cwd, resolved)) return undefined
+  const root = comparableFilePath(path.resolve(cwd))
+  if (!inside(cwd, resolved) && !(path.isAbsolute(value) && inside(root, resolved))) return undefined
   // Resolve existing ancestors too: a newly created file can be under a symlink.
   let ancestor = resolved
   while (!fs.existsSync(ancestor) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor)
   const physical = path.resolve(comparableFilePath(ancestor), path.relative(ancestor, resolved))
-  return inside(comparableFilePath(path.resolve(cwd)), physical) ? resolved : undefined
+  return inside(root, physical) ? resolved : undefined
 }
 
 function readImage(filePath: string): FileImage | undefined {
@@ -155,7 +163,7 @@ function fragmentSnapshot(diffs: readonly FileDiff[], contextualHunks = false): 
 export class DiffReviewManager implements vscode.TextDocumentContentProvider, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<vscode.Uri>()
   private readonly content = new Map<string, string>()
-  private readonly pending = new Map<string, Map<string, PendingFile>>()
+  private readonly pending = new Map<string, PendingCall>()
   private readonly reviews = new Map<string, Map<number, Map<string, ReviewFile>>>()
   private readonly dismissed = new Map<string, Set<string>>()
 
@@ -205,7 +213,7 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
       if (Array.isArray(message?.content)) for (const value of message.content) {
         const block = toolRecord(value)
         if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string'
-          && fileMutation(block.name, block.arguments) !== undefined) {
+          && (block.name === 'apply_patch' || fileMutation(block.name, block.arguments) !== undefined)) {
           this.accept(sessionId, cwd, { ...event, type: 'tool/call', data: {
             turn: data?.turn, callId: block.id, name: block.name, arguments: block.arguments,
           } })
@@ -225,8 +233,11 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
     if (event.type === 'tool/call') {
       const data = record(event.data)
       const mutation = typeof data?.name === 'string' ? fileMutation(data.name, data.arguments) : undefined
-      const files = groupedDiffs(cwd, mutation === undefined ? diffsOf(view, 'call') : [mutationDiff(mutation)], turn)
-      const previous = this.pending.get(key)
+      const patch = data?.name === 'apply_patch' ? patchOperations(toolArguments(data.arguments)?.input) : undefined
+      const files = groupedDiffs(cwd, patch !== undefined
+        ? patchPaths(patch).map(path => ({ path, oldText: null, newText: '' }))
+        : mutation === undefined ? diffsOf(view, 'call') : [mutationDiff(mutation)], turn)
+      const previous = this.pending.get(key)?.files
       for (const [pathKey, file] of files) {
         if (mutation !== undefined) file.mutation = mutation
         const earlier = previous?.get(pathKey)?.before
@@ -239,14 +250,17 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
           if (before !== undefined) file.before = before
         }
       }
-      if (files.size > 0) this.pending.set(key, files)
+      if (files.size > 0) this.pending.set(key, { files, ...(patch === undefined ? {} : { patch }) })
       return false
     }
 
     if (event.type !== 'tool/result') return false
-    const pending = this.pending.get(key)
+    const call = this.pending.get(key)
     this.pending.delete(key)
-    if (normalizeToolResult(event).failed) return false
+    const result = normalizeToolResult(event)
+    if (result.failed) return false
+    if (call?.patch) return this.acceptPatch(sessionId, cwd, event, call.files, call.patch, result.text, replay)
+    const pending = call?.files
 
     // A newly created file may not have had a realpath during tool/call. Resolve
     // pending entries again now that tool/result has made the path observable.
@@ -284,9 +298,67 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
           ...diffLineStats([{ path: displayPath, oldText: before.text, newText: after.text ?? '' }]) }
         : fragmentSnapshot(actualDiffs, mutation !== undefined && !created)
       if (snapshot === undefined) continue
-      this.record(sessionId, { absolutePath, displayPath, turn: fileTurn, identity: comparableFilePath(absolutePath),
+      this.record(sessionId, { cwd, absolutePath, displayPath, turn: fileTurn, identity: comparableFilePath(absolutePath),
         snapshots: [{ ...snapshot, eventSeq: event.seq }] })
       updated = true
+    }
+    return updated
+  }
+
+  private acceptPatch(sessionId: string, cwd: string, event: DshEvent, files: Map<string, PendingFile>,
+    operations: ReturnType<typeof patchOperations>, text: string, replay: boolean): boolean {
+    const meta = record(record(event.data)?.meta)
+    const diffs = diffsFromMeta(meta)
+    if (!diffs || typeof meta?.stopped !== 'boolean') return false
+    const count = meta.stopped ? completedPatchCount(text, operations.length) : operations.length
+    const applied = groupedDiffs(cwd, diffs, turnOf(event))
+    const targets = new Map([...files.values()].map(file => [file.absolutePath, file]))
+    const seen = new Set<string>()
+    const repeated = new Set<string>()
+    for (const op of operations) for (const name of patchPaths([op])) {
+      const key = comparableFilePath(path.resolve(cwd, name))
+      if (seen.has(key)) repeated.add(key)
+      seen.add(key)
+    }
+    let updated = false
+    const track = (file: PendingFile, expected: string | null | undefined, completed: boolean, creation: boolean): void => {
+      const { absolutePath, displayPath, turn, before } = file
+      if (!projectPath(cwd, absolutePath)) return
+      const identity = comparableFilePath(absolutePath)
+      if (!seen.delete(identity)) return
+      const hunks = applied.get(identity)?.diffs ?? []
+      // An interrupted move can leave an applied destination; only display
+      // confirmed hunks for an incomplete operation, never its proposed text.
+      const after = replay ? undefined : readImage(absolutePath)
+      const canCreate = creation && completed && hunks.length === 0 && !repeated.has(identity)
+      const verified = completed && !repeated.has(identity) && before !== undefined && after !== undefined
+        && file.identity === identity && before.text !== after.text && expected === after.text
+        && (before.text === null ? canCreate : after.text === null
+          ? hunks.length === 1 && hunks[0]?.oldText === normalizeDiffText(before.text) && hunks[0].newText === ''
+          : hunks.length > 0 && matchesHunks(before.text, after.text, hunks))
+      const snapshot = verified && before && after
+        ? { before: before.text, after: after.text, fullFile: true,
+          ...diffLineStats([{ path: displayPath, oldText: before.text, newText: after.text ?? '' }]) }
+        : fragmentSnapshot(canCreate && typeof expected === 'string'
+          ? [{ path: displayPath, oldText: null, newText: expected }] : hunks, expected !== null && !canCreate)
+      if (!snapshot) return
+      this.record(sessionId, { cwd, absolutePath, displayPath, turn, identity, snapshots: [{ ...snapshot, eventSeq: event.seq }] })
+      updated = true
+    }
+    for (const [index, op] of operations.entries()) {
+      const source = targets.get(path.resolve(cwd, op.path))
+      const completed = index < count
+      const move = op.kind === 'update' ? op.moveTo : undefined
+      // Deletion metadata includes the complete old text, which can also
+      // reconstruct a moved destination for read-only history replay.
+      const basis = source && applied.get(comparableFilePath(source.absolutePath))?.diffs[0]
+      const before = source?.before?.text ?? (move !== undefined && basis?.newText === '' ? basis.oldText : undefined)
+      const expected = patchedText(op, before ?? undefined)
+      if (source) track(source, op.kind === 'delete' || move !== undefined ? null : expected, completed, op.kind === 'add')
+      if (move !== undefined) {
+        const destination = targets.get(path.resolve(cwd, move))
+        if (destination) track(destination, expected, completed, true)
+      }
     }
     return updated
   }
@@ -408,7 +480,7 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
     const first = review.snapshots[0]
     const continuous = review.snapshots.slice(1).every((snapshot, index) => review.snapshots[index]?.after === snapshot.before)
     if (first?.fullFile === true && review.snapshots.every(snapshot => snapshot.fullFile) && continuous) {
-      const latest = review.snapshots.at(-1)?.after ?? first.after
+      const latest = review.snapshots.at(-1)!.after
       return { before: first.before, after: latest, fullFile: true }
     }
     const separator = '\n\n================ next DeepSeek change ================\n\n'
@@ -483,6 +555,7 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
   }
 
   private validateCurrentFile(review: ReviewFile, expected: string | null): void {
+    if (!projectPath(review.cwd, review.absolutePath)) throw new Error(`Cannot revert ${review.displayPath}: its filesystem target changed.`)
     const reviewPath = comparableFilePath(review.absolutePath)
     if (review.identity !== undefined && reviewPath !== review.identity) throw new Error(`Cannot revert ${review.displayPath}: its filesystem target changed.`)
     const dirty = vscode.workspace.textDocuments.some(document =>
@@ -507,7 +580,10 @@ export class DiffReviewManager implements vscode.TextDocumentContentProvider, vs
       return
     }
     fs.mkdirSync(path.dirname(review.absolutePath), { recursive: true })
-    fs.writeFileSync(review.absolutePath, before, 'utf8')
+    // Deleted files must still be absent. Never follow a dangling link or
+    // overwrite a file recreated between validation and restoration.
+    const absent = this.reviewContent(review).after === null
+    fs.writeFileSync(review.absolutePath, before, { encoding: 'utf8', flag: absent ? 'wx' : 'w' })
   }
 
   private async openReview(review: ReviewFile, preview: boolean): Promise<void> {

@@ -43,6 +43,85 @@ describe('DiffReviewManager', () => {
     return directory
   }
 
+  function patchEvents(input: string, diffs: unknown[], stopped = false, text = 'Success. Updated the following files:') {
+    const args = JSON.stringify({ input: '*** Begin Patch\n' + input + '\n*** End Patch' })
+    const block = { id: 'patch', type: 'tool-call', name: 'apply_patch', arguments: args }
+    const intent = event('assistant/message', 8, { turn: 1, message: { content: [block] } })
+    const call = event('tool/call', 9, { turn: 1, name: block.name, callId: block.id, arguments: args })
+    const result = event('tool/result', 10, { turn: 1, meta: { diffs, stopped },
+      message: { toolCallId: block.id, content: [{ type: 'text', text }] } })
+    return { intent, call, result }
+  }
+
+  it('reviews a live multi-file patch, including create/delete and both halves of a move', async () => {
+    const cwd = temporaryWorkspace(), manager = new DiffReviewManager()
+    const file = (name: string) => path.join(cwd, name)
+    const { intent, call, result } = patchEvents([
+      '*** Add File: new', '+created', '*** Update File: app', '@@', '-a', '+b',
+      '*** Delete File: obsolete', '*** Update File: source', '*** Move to: dest', '@@', '-x', '+y',
+    ].join('\n'), [
+      { path: file('app'), oldText: 'a', newText: 'b' }, { path: file('obsolete'), oldText: 'c\n', newText: '' },
+      { path: file('source'), oldText: 'x\n', newText: '' },
+    ])
+    fs.writeFileSync(file('app'), 'a\r\n')
+    fs.writeFileSync(file('obsolete'), 'c\n')
+    fs.writeFileSync(file('source'), 'x\n')
+    manager.accept('p', cwd, intent)
+    fs.writeFileSync(file('new'), 'created\n')
+    fs.writeFileSync(file('app'), 'b\r\n')
+    fs.unlinkSync(file('obsolete'))
+    fs.unlinkSync(file('source'))
+    fs.writeFileSync(file('dest'), 'y\n')
+    manager.accept('p', cwd, call)
+    expect(manager.accept('p', cwd, result)).toBe(true)
+    const reviews = manager.changedFiles('p')
+    expect(reviews[0]?.files.map(f => [f.path, f.additions, f.deletions, f.canRevert])).toEqual([
+      ['new', 1, 0, true], ['app', 1, 1, true], ['obsolete', 0, 1, true], ['source', 0, 1, true], ['dest', 1, 0, true],
+    ])
+    const history = [call, result].map(event => ({ event }))
+    expect(manager.rebuild('p', cwd, history)).toEqual(reviews)
+    const cold = new DiffReviewManager().rebuild('p', cwd, history)
+    expect(cold[0]?.files.map(f => f.canRevert)).toEqual([false, false, false, false, false])
+    await manager.reviewFile('p', cwd, 'dest', 1)
+    expect(manager.provideTextDocumentContent(mocks.executeCommand.mock.calls.at(-1)![2])).toBe('y\n')
+    fs.writeFileSync(file('obsolete'), 'manual')
+    expect(() => manager.revertAll('p')).toThrow('changed after')
+    expect(fs.readFileSync(file('new'), 'utf8')).toBe('created\n')
+    fs.unlinkSync(file('obsolete'))
+    manager.revertAll('p')
+    expect(fs.readFileSync(file('app'), 'utf8')).toBe('a\r\n')
+    expect(fs.readFileSync(file('obsolete'), 'utf8')).toBe('c\n')
+    expect(fs.readFileSync(file('source'), 'utf8')).toBe('x\n')
+    expect(fs.existsSync(file('dest')) || fs.existsSync(file('new'))).toBe(false)
+  })
+
+  it('never rolls back unexecuted steps of a stopped patch or an unrelated file', () => {
+    const cwd = temporaryWorkspace(), manager = new DiffReviewManager()
+    const { call, result } = patchEvents('*** Add File: ok\n+a\n*** Add File: skipped\n+b',
+      [{ path: 'other', oldText: 'x', newText: 'z' }], true, 'Patch stopped after 1 of 2 operations.\nCompleted:\nA ok')
+    manager.accept('p', cwd, call)
+    fs.writeFileSync(path.join(cwd, 'ok'), 'a\n')
+    fs.writeFileSync(path.join(cwd, 'skipped'), 'b\n')
+    manager.accept('p', cwd, result)
+    expect(manager.changedFiles('p')[0]?.files).toEqual([{ path: 'ok', additions: 1, deletions: 0, canRevert: true }])
+    manager.revertAll('p')
+    expect(fs.readFileSync(path.join(cwd, 'skipped'), 'utf8')).toBe('b\n')
+  })
+
+  it('requires matching edits and applied hunks, and ignores rejected patches', () => {
+    const cwd = temporaryWorkspace(), manager = new DiffReviewManager()
+    const { call, result } = patchEvents('*** Update File: file\n@@\n-old\n+requested', [{ path: 'file', oldText: 'old', newText: 'actual' }])
+    fs.writeFileSync(path.join(cwd, 'file'), 'old\n')
+    manager.accept('p', cwd, call)
+    fs.writeFileSync(path.join(cwd, 'file'), 'actual\n')
+    manager.accept('p', cwd, result)
+    expect(manager.changedFiles('p')[0]?.files[0]?.canRevert).toBe(false)
+    expect(() => manager.revertAll('p')).toThrow('snapshot')
+    expect(manager.keepFile('p', cwd, 'file', 1)).toEqual([])
+    ;(result.data as any).error = { code: 'refused' }
+    expect(manager.rebuild('other', cwd, [call, result].map(event => ({ event })))).toEqual([])
+  })
+
   function modernEvents(name: 'edit' | 'write', args: Record<string, unknown>, before: string | null, after: string, turn = 1) {
     const callId = `modern-${turn}`
     const call = event('tool/call', turn * 10, { turn, callId, name, arguments: JSON.stringify(args) })
