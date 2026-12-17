@@ -147,6 +147,7 @@ function projectChunk(current: ConversationMessage | undefined, id: string, chun
 export interface ConversationImage {
   attachmentId: string
   mediaType: ImageMediaType
+  bytes?: number
   width: number
   height: number
   name?: string
@@ -236,6 +237,8 @@ function imageContent(value: unknown): ConversationImage[] {
         found.set(attachment.attachmentId, {
           attachmentId: attachment.attachmentId,
           mediaType,
+          ...(typeof attachment.bytes === 'number' && Number.isSafeInteger(attachment.bytes) && attachment.bytes > 0
+            ? { bytes: attachment.bytes } : {}),
           width: attachment.width,
           height: attachment.height,
           ...(typeof attachment.name === 'string' ? { name: attachment.name } : {}),
@@ -361,7 +364,8 @@ export class ConversationProjector {
       const callId = result.callId ?? String(event.seq)
       const id = `tool:${callId}`
       const current = this.byId.get(id)
-      const failed = result.failed
+      const stopped = current?.text === 'apply_patch' && record(data.meta)?.stopped === true
+      const failed = result.failed || stopped
       const rawResult = result.text
       const images = imageContent(result.content)
       this.set(id, {
@@ -369,11 +373,11 @@ export class ConversationProjector {
         role: 'tool',
         ...((turn ?? current?.turn) === undefined ? {} : { turn: (turn ?? current?.turn)! }),
         text: current?.text ?? 'Tool',
-        detail: failed ? 'Failed' : 'Completed',
+        detail: stopped ? 'Stopped' : failed ? 'Failed' : 'Completed',
         failed,
         ...(current?.callView === undefined ? {} : { callView: current.callView }),
         ...(current?.rawInput === undefined ? {} : { rawInput: current.rawInput }),
-        resultView: toolView(view, 'result') ?? presentToolResult(current?.text ?? '', current?.rawInput, event, failed),
+        resultView: toolView(view, 'result') ?? presentToolResult(current?.text ?? '', current?.rawInput, event, result.failed),
         ...(rawResult === '' ? {} : { rawResult }),
         ...(images.length > 0 ? { images } : {}),
       })

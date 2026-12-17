@@ -3,9 +3,30 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
-import { findSourceRoot, parseDshWebUrl, resolveLaunch, webArgsForDshVersion } from '../src/launch.ts'
+import { dshNodeInterpreter, findSourceRoot, parseDshWebUrl, resolveLaunch, webArgsForDshVersion } from '../src/launch.ts'
+import { needsNodeCheck, nodeUpgradeHint } from '../src/runtime-endpoint.ts'
 
 describe('DSH launch resolution', () => {
+  it('only advises managed 0.3 launches on a known unsupported Node version', () => {
+    expect(needsNodeCheck('dsh v0.3.0-rc.2')).toBe(true)
+    expect(needsNodeCheck('0.2.1-rc.5')).toBe(false)
+    for (const version of ['v24.22.3', '24.23.0', '26.13.1', '27.0.0', undefined, 'wrapper']) {
+      expect(nodeUpgradeHint(version, false)).toBeUndefined()
+    }
+    for (const version of ['22.21.0', '24.22.2', '25.1.0', '26.13.0']) {
+      expect(nodeUpgradeHint(version, false)).toContain('VS Code PATH')
+    }
+    expect(nodeUpgradeHint('v24.18.1', true)).toContain('executable')
+  })
+
+  it.skipIf(process.platform === 'win32')('distinguishes npm Node launchers from custom wrappers', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'dsh-interpreter-'))
+    const launch = { command: 'dsh', args: ['--version'], sourceCheckout: false }
+    writeFileSync(join(bin, 'dsh'), '#!/usr/bin/env node\n')
+    expect(dshNodeInterpreter(launch, { PATH: bin })).toBe('node')
+    writeFileSync(join(bin, 'dsh'), '#!/bin/sh\n')
+    expect(dshNodeInterpreter(launch, { PATH: bin })).toBeUndefined()
+  })
   it('recognizes only the official web URL announcement', () => {
     expect(parseDshWebUrl('dsh web: http://127.0.0.1:43127')).toBe('http://127.0.0.1:43127')
     expect(parseDshWebUrl('info dsh web: http://127.0.0.1:8080 (LAN: ignored)')).toBe('http://127.0.0.1:8080')

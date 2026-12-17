@@ -1,5 +1,6 @@
 import type { DshEvent } from './conversation.js'
 import { normalizeToolResult } from './tool-result.js'
+import { patchOperations, patchPaths } from './tool-patch.js'
 
 type RecordValue = Record<string, unknown>
 export interface FileDiff { path: string; oldText: string | null; newText: string }
@@ -70,6 +71,12 @@ function shellResult(text: string): RecordValue {
 export function presentToolCall(name: string, raw: unknown): RecordValue | undefined {
   const args = toolArguments(raw)
   if (args === undefined) return undefined
+  if (name === 'apply_patch') {
+    const paths = patchPaths(patchOperations(args.input))
+    if (paths.length === 0) return undefined
+    return { card: 'generic', title: `Apply patch (${paths.length} ${paths.length === 1 ? 'file' : 'files'})`,
+      locations: paths.map(path => ({ path })) }
+  }
   const mutation = fileMutation(name, args)
   if (mutation !== undefined) return { card: 'diff', title: `${name === 'write' ? 'Write' : 'Edit'} ${mutation.path}`,
     diffs: [mutationDiff(mutation)], locations: [{ path: mutation.path }] }
@@ -97,6 +104,21 @@ export function presentToolResult(name: string, raw: unknown, event: DshEvent, f
   if (call === undefined && text === '' && meta === undefined) return undefined
   const generic: RecordValue = { card: 'generic', ...(call?.title === undefined ? {} : { title: call.title }), content: [{ type: 'text', text }] }
   if (failed) return generic
+  if (name === 'apply_patch') {
+    const diffs = diffsFromMeta(meta)
+    if (diffs === undefined || typeof meta?.stopped !== 'boolean') return generic
+    if (meta.stopped) return { ...generic, title: 'Apply patch (stopped)' }
+    // New files have no before-image and therefore no DSH hunk. Only
+    // supplement confirmed, complete calls, never failed or skipped operations.
+    const additions = patchOperations(toolArguments(raw)?.input).flatMap(op => {
+      if (op.kind !== 'add') return []
+      const relative = op.path.replaceAll('\\', '/').replace(/^\.\//, '')
+      if (diffs.some(diff => diff.path === op.path || diff.path.replaceAll('\\', '/').endsWith('/' + relative))) return []
+      return [{ path: op.path, oldText: null, newText: op.content }]
+    })
+    return diffs.length + additions.length === 0 ? generic
+      : { card: 'diff', title: call?.title, diffs: [...diffs, ...additions] }
+  }
   const mutation = fileMutation(name, raw)
   if (mutation !== undefined) {
     const diffs = diffsFromMeta(meta)

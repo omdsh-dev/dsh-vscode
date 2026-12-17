@@ -222,6 +222,7 @@
     "publish:marketplace": "vsce publish --readme-path README.marketplace.md"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-fs-patch": "0.3.0-rc.2",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@types/node": "^22.20.0",
     "@types/vscode": "^1.100.0",

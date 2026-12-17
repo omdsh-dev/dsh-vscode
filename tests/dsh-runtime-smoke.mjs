@@ -23,6 +23,8 @@ const withCredentials = credentialEnv || process.argv.includes('--credentials')
 assert(!withSubagents || withTools, '--subagents requires --tools')
 assert(cli, 'Pass the absolute path to an installed DSH lib/bin.js; this test never installs or upgrades DSH.')
 const version = JSON.parse(await readFile(join(dirname(resolve(cli)), '../package.json'), 'utf8')).version
+const modern = /^0\.[23]\./.test(version)
+const withPatch = version.startsWith('0.3.')
 const withProjectionFixtures = process.argv.includes('--projection-fixtures')
 assert(!withProjectionFixtures || version.startsWith('0.2.1-'), 'Projection fixtures target the released 0.2.1 wire/storage formats')
 const root = await mkdtemp(join(tmpdir(), 'dsh-sidebar-compat-'))
@@ -32,17 +34,19 @@ const entry = join(root, 'client.cjs')
 await build({ stdin: { contents: `export { DshConnection } from './src/dsh-connection.ts';
 export { DshClient } from './src/dsh-client.ts'; export { redactDshSecrets } from './src/runtime-output.ts';
 export { ConversationProjector } from './src/conversation.ts';
+export { toolWriteIntents } from './src/tool-write-guard.ts';
 export { ConversationNavigation } from './src/conversation-navigation.ts';
 export { inspectContext, readContextHistory } from './src/context-inspector.ts';`,
   resolveDir: process.cwd(), loader: 'ts' }, outfile: entry, bundle: true, platform: 'node', format: 'cjs',
   external: ['bufferutil', 'utf-8-validate'], logLevel: 'silent' })
-const { DshConnection, DshClient, redactDshSecrets, ConversationProjector, ConversationNavigation, inspectContext, readContextHistory } = createRequire(import.meta.url)(entry)
+const { DshConnection, DshClient, redactDshSecrets, ConversationProjector, ConversationNavigation, inspectContext, readContextHistory, toolWriteIntents } = createRequire(import.meta.url)(entry)
 let modelServer, requests = 0, releaseFirst
 const firstResponse = new Promise(resolveFirst => { releaseFirst = resolveFirst })
 let releaseChild, childRequests = 0
 const childResponse = new Promise(resolveChild => { releaseChild = resolveChild })
 const patchArgs = []
 if (withTools) {
+  if (withPatch) await writeFile(join(workspace, 'edit.txt'), 'old\n')
   await writeFile(join(workspace, 'AGENTS.md'), 'Use the local compatibility fixture.\n')
   modelServer = createServer(async (request, response) => {
     if (request.method !== 'POST' || !request.url?.endsWith('/chat/completions')) { response.writeHead(404); response.end(); return }
@@ -63,7 +67,8 @@ if (withTools) {
       ['write', { file_path: 'smoke.txt', content: 'Runtime smoke passed\n' }],
       ['read', { file_path: 'missing.txt' }],
       ['read', { file_path: 'smoke.txt' }],
-      ...(version.startsWith('0.2.') ? [['bash', { command: 'node -e "setTimeout(() => {}, 30000)"',
+      ...(withPatch ? [['apply_patch', { input: '*** Begin Patch\n*** Add File: added.txt\n+created\n*** Update File: edit.txt\n@@\n-old\n+new\n*** End Patch' }]] : []),
+      ...(modern ? [['bash', { command: 'node -e "setTimeout(() => {}, 30000)"',
         description: 'Start temporary compatibility test background process', run_in_background: true }]] : []),
       ...(withSubagents ? [['subagent', { description: 'Inspect local smoke fixture', prompt: 'SUBAGENT_SMOKE_ONLY: Read smoke.txt and missing-child.txt, then reply with Child task verified.', run_in_background: false }]] : []),
     ]
@@ -78,7 +83,7 @@ if (withTools) {
   })
   await new Promise((resolveListen, reject) => { modelServer.once('error', reject); modelServer.listen(0, '127.0.0.1', resolveListen) })
   const patch = join(root, 'smoke.patch.yml')
-  await writeFile(patch, `- id: llm-pi-ai\n  config:\n    providers:\n      compat-smoke:\n        displayName: Compatibility smoke\n        api: openai-completions\n        apiKeyEnv: DSH_SMOKE_API_KEY\n        baseURL: http://127.0.0.1:${modelServer.address().port}/v1\n        models:\n          - id: smoke\n            name: Smoke\n            contextWindow: 65536\n            maxTokens: 1024\n`)
+  await writeFile(patch, `- id: llm-pi-ai\n  config:\n    providers:\n      compat-smoke:\n        displayName: Compatibility smoke\n        api: openai-completions\n        apiKeyEnv: DSH_SMOKE_API_KEY\n        baseURL: http://127.0.0.1:${modelServer.address().port}/v1\n        models:\n          - id: smoke\n            name: Smoke\n            input: [text, image]\n            contextWindow: 65536\n            maxTokens: 1024\n`)
   patchArgs.push('--patch', patch)
 }
 // DSH loads .env only from this fresh DSH_HOME and invoking workspace. Do not
@@ -112,7 +117,7 @@ try {
     client = new DshClient(connection)
     client.onFrame(frame => {
       frames.push(frame.payload)
-      // This isolated fixture issues only the four hardcoded local tools above.
+      // This isolated fixture issues only the hardcoded local tools above.
       if (withTools && frame.payload.type === 'approval/requested') {
         void client.respond(frame.rpcId, { sessionId: frame.payload.sessionId, outcome: 'allowed-once' }).catch(error => errors.push(error))
       }
@@ -162,18 +167,20 @@ try {
   const commands = await client.listCommands(first.sessionId)
   assert(commands.some(command => command.name === 'permission'))
   const options = await client.permissionOptions()
-  if (version.startsWith('0.2.')) assert(options?.some(option => option.value === 'workspace-write'))
+  if (modern) assert(options?.some(option => option.value === 'workspace-write'))
   const command = await client.executeCommand(first.sessionId, '/permission workspace-write')
   assert.equal(command.result.kind, 'success')
   await waitFor(() => frames.some(frame => frame.type === 'session/projection' && frame.sessionId === first.sessionId
     && frame.key === 'permissions' && frame.value.currentValue === 'workspace-write'))
-  if (version.startsWith('0.2.')) {
+  if (modern) {
     await waitFor(() => [first, second].every(session => frames.some(frame => frame.type === 'host/jobs-status'
       && frame.sessionId === session.sessionId && frame.available === true)))
   }
   if (withTools) {
     await client.selectModel(first.sessionId, { provider: 'compat-smoke', model: 'smoke' })
-    await client.prompt(first.sessionId, 'Create smoke.txt containing Runtime smoke passed, then read it back.')
+    const images = modern ? [{ type: 'image', mediaType: 'image/png', name: 'icon.png',
+      data: (await readFile(new URL('../media/deepseek.png', import.meta.url))).toString('base64') }] : []
+    await client.prompt(first.sessionId, 'Create smoke.txt containing Runtime smoke passed, then read it back.', images)
     await waitFor(() => requests === 1)
     const queue = () => frames.filter(frame => frame.type === 'session/queue' && frame.sessionId === first.sessionId).at(-1)?.items ?? []
     await client.prompt(first.sessionId, 'Queued follow-up')
@@ -231,13 +238,30 @@ try {
     const live = new ConversationProjector()
     for (const frame of frames) if (frame.type === 'session/event' && frame.sessionId === first.sessionId) live.apply(frame.event)
     const tools = live.messages().filter(message => message.role === 'tool')
-    assert.equal(tools.length, (version.startsWith('0.2.') ? 4 : 3) + (withSubagents ? 1 : 0))
+    assert.equal(tools.length, 3 + Number(modern) + Number(withPatch) + Number(withSubagents))
     assert.equal(tools.filter(message => message.failed).length, 1, tools.filter(message => message.failed).map(message => message.rawResult).join('\n'))
     assert(tools.every(message => message.rawResult?.length > 0))
     const replay = new ConversationProjector()
     const history = await client.openSession(first.sessionId); history.activate()
     replay.reset(history.events)
     assert.deepEqual(replay.messages().filter(message => message.role === 'tool'), tools)
+    if (modern) {
+      const image = replay.messages().find(message => message.role === 'user' && message.images?.length)?.images[0]
+      assert(image?.bytes > 0)
+      const stored = await client.attachment(first.sessionId, image)
+      assert.equal(stored.attachment.attachmentId, image.attachmentId)
+      assert.equal(stored.attachment.mediaType, image.mediaType)
+      assert.equal(Buffer.from(stored.data, 'base64').length, image.bytes)
+      console.log(`PASS ${version}: stored image reference and history reload`)
+    }
+    if (withPatch) {
+      const call = history.events.find(({ event }) => event.type === 'tool/call' && event.data.name === 'apply_patch')
+      assert.deepEqual(toolWriteIntents(call.event)[0].paths, ['added.txt', 'edit.txt'])
+      assert.equal(await readFile(join(workspace, 'edit.txt'), 'utf8'), 'new\n')
+      assert.equal(await readFile(join(workspace, 'added.txt'), 'utf8'), 'created\n')
+      assert.equal(tools.find(message => message.text === 'apply_patch').resultView.diffs.length, 2)
+      console.log(`PASS ${version}: multi-file patch targets, applied hunks and new file`)
+    }
     // Start with just the tail to exercise real session/page history reads.
     const navigation = new ConversationNavigation(first.sessionId, history.events.slice(-1), true,
       (before, signal) => client.history(first.sessionId, before, signal), () => true)
@@ -251,7 +275,7 @@ try {
     revealed.reset(navigation.reveal(found.matches[0].id).entries)
     assert.deepEqual(revealed.messages(), replay.messages())
     console.log(`PASS ${version}: conversation search, real earlier-history paging and reveal with unchanged message projection`)
-    if (version.startsWith('0.2.')) {
+    if (modern) {
       const recorded = await readContextHistory(history.events, history.hasMore, before => client.history(first.sessionId, before), () => true)
       const snapshot = inspectContext(first.sessionId, recorded.entries, recorded.complete, await client.listSkills(first.sessionId), { available: false })
       const group = id => snapshot.groups.find(group => group.id === id)
@@ -261,7 +285,7 @@ try {
       assert.deepEqual(snapshot.warnings, [])
       console.log(`PASS ${version}: context inspector reads real system prompt, tool schemas and project rules`)
     }
-    if (version.startsWith('0.2.')) {
+    if (modern) {
       const jobs = () => frames.filter(frame => frame.type === 'session/jobs' && frame.sessionId === first.sessionId).at(-1)?.jobs ?? []
       await waitFor(() => jobs().some(job => job.status === 'running'))
       const job = jobs().find(job => job.status === 'running')
@@ -291,7 +315,7 @@ try {
   assert.equal(errors.length, 0, errors.map(e => e.message).join('\n'))
   console.log(JSON.stringify({ version, result: 'passed', checks: ['auth', 'control', 'create/list', 'follow', 'models',
     'presets', 'plugins', 'settings', 'skills', 'commands', 'permissions', 'switch', 'reconnect', 'history', 'archive',
-    ...(version.startsWith('0.2.') ? ['permission catalog', 'job streams'] : [])], isolatedDirectory: root }))
+    ...(modern ? ['permission catalog', 'job streams'] : [])], isolatedDirectory: root }))
 } catch (error) {
   console.error(redactDshSecrets(diagnostics.slice(-8000)))
   throw error

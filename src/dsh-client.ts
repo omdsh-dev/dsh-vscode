@@ -147,7 +147,14 @@ export class DshClient {
 
   constructor(private readonly connection: DshConnection, requestSessions: readonly string[] = []) {
     this.api = new DshRemoteApi(connection, this.lifetime.signal)
-    this.catalog = new RemoteRead(() => this.call('session/modelCatalog', {}), this.lifetime.signal)
+    this.catalog = new RemoteRead(async () => {
+      try { return await this.call<ModelCatalog>('models/catalog', {}) }
+      catch (error) {
+        // Only an absent Remote permits the pre-0.3 catalog, not a provider or auth failure.
+        if (!(error instanceof DshConnectionError && error.code === 'http-error' && error.status === 404)) throw error
+        return this.call<ModelCatalog>('session/modelCatalog', {})
+      }
+    }, this.lifetime.signal)
     this.presets = new RemoteRead(() => this.call('agentPresets/list', {}, 10_000), this.lifetime.signal)
     this.permissionCatalog = new RemoteRead(async () => {
       try {
@@ -231,7 +238,19 @@ export class DshClient {
     return { current, routable, groups: catalog.groups, failures: catalog.failures }
   }
 
-  attachment(sessionId: string, attachmentId: string): Promise<{ attachment: ImageAttachment; data: string }> {
+  async attachment(sessionId: string, image: Omit<ImageAttachment, 'bytes'> & { bytes?: number }): Promise<{ attachment: ImageAttachment; data: string }> {
+    const { attachmentId, bytes, mediaType, width, height, name } = image
+    if (bytes !== undefined) {
+      // Use only the durable reference, never a hydrated data URL or UI state.
+      const attachment = { attachmentId, bytes, mediaType, width, height, ...(name === undefined ? {} : { name }) }
+      try { return await this.call('session/attachment', { request: { sessionId, attachment } }) }
+      catch (error) {
+        // Older gateways reject the reference at the request schema boundary.
+        // Never retry auth, missing images or errors returned by the attachment store.
+        if (!(error instanceof DshConnectionError && error.code === 'gateway/input-invalid'
+          && error.message.includes('session/attachment: wire field "request" failed boundary validation'))) throw error
+      }
+    }
     return this.call('session/attachment', { request: { sessionId, attachmentId } })
   }
   pluginInventory(): Promise<PluginInventorySnapshot> { return this.call('pluginInventory/list', {}) }

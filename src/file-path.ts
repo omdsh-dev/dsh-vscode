@@ -7,8 +7,13 @@ export function comparableFilePath(filePath: string): string {
   try {
     return path.normalize(fs.realpathSync.native(normalized))
   } catch {
-    // Missing paths have no filesystem identity yet. Preserve their spelling so
-    // case-sensitive volumes never merge two distinct future files.
+    // A patch may create or delete the leaf between observations. Resolve
+    // existing parents (e.g. /var -> /private/var) but never fold missing names.
+    let parent = path.dirname(normalized)
+    while (parent !== path.dirname(parent)) {
+      try { return path.join(fs.realpathSync.native(parent), path.relative(parent, normalized)) }
+      catch { parent = path.dirname(parent) }
+    }
     return normalized
   }
 }

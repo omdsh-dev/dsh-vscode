@@ -13,6 +13,21 @@ describe('0.1.2 built-in tool presentation', () => {
   const args = { file_path: 'app.ts', old_string: 'old', new_string: 'new' }
   const diffs = [{ path: 'app.ts', oldText: 'context\nold\ncontext', newText: 'context\nnew\ncontext' }]
 
+  it('renders patch results from actual hunks plus successful creates, not stopped or rejected requests', () => {
+    const patch = { input: '*** Begin Patch\n*** Update File: app.ts\n@@\n-old\n+new\n*** Add File: b\n+text\n*** End Patch' }
+    const call = { type: 'tool/call', seq: 1, time: 1, data: { name: 'apply_patch', callId: 'call', arguments: JSON.stringify(patch) } }
+    const projector = new ConversationProjector()
+    projector.reset([call, result({ diffs, stopped: false })])
+    expect(projector.messages()[0]).toMatchObject({
+      callView: { title: 'Apply patch (2 files)', locations: [{ path: 'app.ts' }, { path: 'b' }] },
+      resultView: { card: 'diff', diffs: [...diffs, { path: 'b', oldText: null, newText: 'text\n' }] },
+    })
+    projector.reset([call, result({ diffs, stopped: true }, 'Patch stopped')])
+    expect(projector.messages()[0]).toMatchObject({ failed: true, detail: 'Stopped',
+      resultView: { card: 'generic', title: 'Apply patch (stopped)' }, rawResult: 'Patch stopped' })
+    expect(presentToolResult('apply_patch', patch, result({ diffs, stopped: false }), true)).not.toHaveProperty('diffs')
+  })
+
   it('uses applied contextual hunks, identically for live events and history without legacy views', () => {
     const entries = [
       { type: 'tool/call', seq: 1, time: 1, data: { turn: 1, callId: 'call', name: 'edit', arguments: JSON.stringify(args) } },

@@ -1483,10 +1483,12 @@ export class DshChatController implements vscode.Disposable {
     for (const image of images) {
       const key = `${sessionId}\u0000${image.attachmentId}`
       if (this.attachmentResults.has(key) || this.attachmentLoads.has(key)) continue
-      const load = client.attachment(sessionId, image.attachmentId)
+      const load = client.attachment(sessionId, image)
         .then((result) => {
           if (this.client !== client || this.attachmentLoads.get(key) !== load) return
-          if (result.attachment.attachmentId !== image.attachmentId || result.attachment.mediaType !== image.mediaType) {
+          if (result.attachment.attachmentId !== image.attachmentId || result.attachment.mediaType !== image.mediaType
+            || result.attachment.width !== image.width || result.attachment.height !== image.height
+            || (image.bytes !== undefined && result.attachment.bytes !== image.bytes)) {
             throw new Error('DeepSeek Harness returned mismatched image metadata.')
           }
           this.attachmentResults.set(key, { data: result.data })

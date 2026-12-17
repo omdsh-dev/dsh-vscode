@@ -1,5 +1,6 @@
 import * as path from 'node:path'
 import type { DshEvent } from './conversation.js'
+import { patchOperations, patchPaths } from './tool-patch.js'
 
 export interface ToolWriteIntent {
   callId: string
@@ -35,17 +36,18 @@ function pathsFromArguments(name: string, value: unknown): string[] {
   if (!modifyingTool(name)) return []
   const args = parsedArguments(value)
   if (args === undefined) return []
-  return ['file_path', 'filePath', 'path'].flatMap(key => {
+  const patch = name.toLowerCase().split(/[/:.]/).at(-1) === 'apply_patch' ? patchPaths(patchOperations(args.input)) : []
+  return patch.concat(['file_path', 'filePath', 'path'].flatMap(key => {
     const candidate = args[key]
     return typeof candidate === 'string' && candidate.trim() !== '' ? [candidate] : []
-  })
+  }))
 }
 
 function pathsFromView(value: unknown): string[] {
   const wrapper = record(value)
   const view = wrapper?.for === 'call' ? record(wrapper.view) : record(value)
   if (view?.card !== 'diff' || !Array.isArray(view.diffs)) return []
-  return view.diffs.flatMap(diff => {
+  return [...view.diffs, ...(Array.isArray(view.locations) ? view.locations : [])].flatMap(diff => {
     const candidate = record(diff)?.path
     return typeof candidate === 'string' && candidate.trim() !== '' ? [candidate] : []
   })

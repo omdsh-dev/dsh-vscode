@@ -31,6 +31,7 @@ vi.mock('vscode', () => ({
 vi.mock('../src/launch.ts', async importOriginal => ({
   ...await importOriginal<typeof import('../src/launch.ts')>(),
   findSourceRoot: () => undefined,
+  dshNodeInterpreter: () => 'node',
   resolveLaunch: (_root: string, _executable: string, args: string[]) => ({ command: 'dsh', args, env: {} }),
 }))
 
@@ -38,13 +39,13 @@ vi.mock('node:child_process', async () => {
   const { EventEmitter } = await import('node:events')
   const { PassThrough } = await import('node:stream')
   return {
-    spawn: vi.fn((_command: string, args: string[]) => {
+    spawn: vi.fn((command: string, args: string[]) => {
       const child = Object.assign(new EventEmitter(), {
         pid: 123, exitCode: null as number | null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
       }) as unknown as ChildProcessWithoutNullStreams
       if (args.includes('--version')) {
         queueMicrotask(() => {
-          child.stdout.emit('data', state.version + '\n')
+          child.stdout.emit('data', (command === 'node' ? 'v24.18.1' : state.version) + '\n')
           child.emit('exit', 0)
           child.emit('close', 0)
         })
@@ -249,6 +250,17 @@ describe('authenticated runtime startup', () => {
     await expect(instance.start()).rejects.toThrow('0.1.2-rc.1')
     expect(state.children).toEqual([])
     expect(instance.state.kind).toBe('failed')
+  })
+
+  it('diagnoses an outdated CLI interpreter without preventing a managed launch', async () => {
+    state.version = '0.3.0-rc.2'
+    const { instance, logs } = runtime()
+    const pending = instance.start()
+    const failed = expect(pending).rejects.toThrow('detected v24.18.1')
+    await vi.waitFor(() => expect(state.children).toHaveLength(1))
+    expect(logs.join('\n')).toContain('^24.22.3 or >=26.13.1')
+    state.children[0]!.emit('exit', 1)
+    await failed
   })
 
   it('does not report ready after stop interrupts an authentication request', async () => {

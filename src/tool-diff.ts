@@ -57,6 +57,10 @@ export function verifiedMutation(before: string | null, after: string | null, mu
     if (crlf > lf) expected = expected.replaceAll('\n', '\r\n')
   }
   if (after !== expected || before === after || applied === undefined) return false
+  return matchesHunks(before, after, applied)
+}
+
+export function matchesHunks(before: string, after: string, applied: readonly FileDiff[]): boolean {
   const computed = appliedHunks(before, after)
   return computed !== undefined && computed.length === applied.length && computed.every((diff, index) =>
     diff.oldText === applied[index]?.oldText && diff.newText === applied[index]?.newText)
